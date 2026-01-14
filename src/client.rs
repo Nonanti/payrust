@@ -6,8 +6,8 @@ use tokio::sync::RwLock;
 use crate::api::OrderBuilder;
 use crate::error::{ApiErrorResponse, Error, Result};
 use crate::models::{
-    CaptureOrderRequest, CreateOrderRequest, Order, Refund, RefundRequest, VerifyWebhookRequest,
-    VerifyWebhookResponse, WebhookEvent, WebhookHeaders,
+    CaptureOrderRequest, CreateOrderRequest, Order, Refund, RefundRequest, VerifyWebhookResponse,
+    WebhookEvent, WebhookHeaders,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,24 +73,28 @@ impl PayPal {
         client_id: impl Into<String>,
         client_secret: impl Into<String>,
     ) -> Result<Self> {
-        Self::new(client_id, client_secret, Environment::Sandbox).await
+        Self::new(client_id, client_secret, Environment::Sandbox, None).await
     }
 
     pub async fn live(
         client_id: impl Into<String>,
         client_secret: impl Into<String>,
     ) -> Result<Self> {
-        Self::new(client_id, client_secret, Environment::Live).await
+        Self::new(client_id, client_secret, Environment::Live, None).await
     }
 
     pub async fn new(
         client_id: impl Into<String>,
         client_secret: impl Into<String>,
         environment: Environment,
+        client: Option<reqwest::Client>,
     ) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .build()?;
+        let client = match client {
+            Some(v) => v,
+            None => reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .build()?,
+        };
 
         let paypal = Self {
             inner: Arc::new(PayPalInner {
@@ -212,7 +216,7 @@ impl PayPal {
         self.handle_response(response).await
     }
 
-    pub async fn get_order(&self, order_id: &str) -> Result<Order> {
+    async fn get_order(&self, order_id: &str) -> Result<Order> {
         let url = format!(
             "{}/v2/checkout/orders/{}",
             self.inner.environment.base_url(),
@@ -225,6 +229,7 @@ impl PayPal {
         self.handle_response(response).await
     }
 
+    #[cfg(not(feature = "v6"))]
     pub async fn client_token(&self) -> Result<String> {
         let url = format!(
             "{}/v1/identity/generate-token",
@@ -234,6 +239,40 @@ impl PayPal {
         let response = self.inner.client.post(&url).headers(headers).send().await?;
         let token: ClientTokenResponse = self.handle_response(response).await?;
         Ok(token.client_token)
+    }
+
+    #[cfg(feature = "v6")]
+    pub async fn client_token(&self) -> Result<String> {
+        let url = format!("{}/v1/oauth2/token", self.inner.environment.base_url());
+
+        let credentials = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            format!("{}:{}", self.inner.client_id, self.inner.client_secret),
+        );
+
+        let response = self
+            .inner
+            .client
+            .post(&url)
+            .header(AUTHORIZATION, format!("Basic {}", credentials))
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body("grant_type=client_credentials&response_type=client_token")
+            .send()
+            .await?;
+
+        if !response.status().is_success() {
+            let error: ApiErrorResponse = response.json().await?;
+            return Err(error.into());
+        }
+
+        let token_response: TokenResponse = response.json().await?;
+
+        let access_token = AccessToken {
+            token: token_response.access_token,
+            expires_at: std::time::Instant::now()
+                + std::time::Duration::from_secs(token_response.expires_in),
+        };
+        Ok(access_token.token)
     }
 
     pub async fn capture(&self, order_id: &str) -> Result<Order> {
@@ -298,16 +337,22 @@ impl PayPal {
             .ok_or_else(|| Error::WebhookVerification("Webhook ID not set".into()))?;
 
         let webhook_event: serde_json::Value = serde_json::from_str(body)?;
-
-        let verify_request = VerifyWebhookRequest {
-            webhook_id: webhook_id.clone(),
-            transmission_id: webhook_headers.transmission_id,
-            transmission_time: webhook_headers.transmission_time,
-            cert_url: webhook_headers.cert_url,
-            auth_algo: webhook_headers.auth_algo,
-            transmission_sig: webhook_headers.transmission_sig,
-            webhook_event: webhook_event.clone(),
-        };
+        let verify_request = format!(
+            r#"{{"webhook_id":"{}",
+            "transmission_id": "{}",
+            "transmission_time": "{}",
+            "cert_url": "{}",
+            "auth_algo": "{}",
+            "transmission_sig": "{}",
+            "webhook_event":{}}}"#,
+            webhook_id.clone(),
+            webhook_headers.transmission_id,
+            webhook_headers.transmission_time,
+            webhook_headers.cert_url,
+            webhook_headers.auth_algo,
+            webhook_headers.transmission_sig,
+            body
+        );
 
         let url = format!(
             "{}/v1/notifications/verify-webhook-signature",
@@ -320,12 +365,12 @@ impl PayPal {
             .client
             .post(&url)
             .headers(headers)
-            .json(&verify_request)
+            .header("Content_Type", "application/json")
+            .body(verify_request)
             .send()
             .await?;
 
         let verify_response: VerifyWebhookResponse = self.handle_response(response).await?;
-
         if !verify_response.is_success() {
             return Err(Error::WebhookVerification(
                 "Signature verification failed".into(),
